@@ -799,10 +799,10 @@ class plugin(object):
         return rdata
 
     def updateZip(self, request_zip):
-        tmp_path = mw.getPanelDir() + '/temp'
-        if not os.path.exists(tmp_path):
-            os.makedirs(tmp_path)
-        mw.execShell("rm -rf " + tmp_path + '/*')
+        with tempfile.TemporaryDirectory() as tmp_path:
+            if not os.path.exists(tmp_path):
+                os.makedirs(tmp_path)
+            mw.execShell("rm -rf " + tmp_path + '/*')
 
         tmp_file = tmp_path + '/plugin_tmp.zip'
         if request_zip.filename[-4:] != '.zip':
@@ -847,8 +847,8 @@ class plugin(object):
         except:
             mw.execShell("rm -rf " + tmp_path)
             return mw.returnData(False, '在压缩包中没有找到插件信息,请检查插件包!')
-        protectPlist = ('openresty', 'mysql', 'php', 'redis', 'memcached'
-                        'mongodb', 'swap', 'gogs', 'pureftp')
+        protectPlist = ('openresty', 'mysql', 'mariadb', 'postgresql', 'redis', 'memcached'
+                        'mongodb', 'swap', 'gogs', 'pureftp','php')
         if data['name'] in protectPlist:
             return mw.returnData(False, '[' + data['name'] + '],重要插件不可修改!')
         return data
@@ -894,12 +894,15 @@ class plugin(object):
         args  = '',
         script  = 'index',
     ):
-
         # 防止目录穿越与命令注入: 插件名/脚本名只允许安全字符
         if not re.fullmatch(r'[A-Za-z0-9_.-]+', name or '') or '..' in name:
             return ('', '非法的插件名称!')
         if not re.fullmatch(r'[A-Za-z0-9_.-]+', script or '') or '..' in script:
             return ('', '非法的脚本名称!')
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+', func or ''):
+            return ('', '非法的函数名称!')
+        if version != '' and not re.fullmatch(r'[A-Za-z0-9_.:-]+', version):
+            return ('', '非法的版本参数!')
 
         if mw.inArray(['start','stop','restart','reload','uninstall_pre_inspection','install','uninstall'], func):
             self.runByCache(name, func, version)
@@ -929,13 +932,21 @@ class plugin(object):
             try:
                 obj = json.loads(args)
                 if isinstance(obj, dict):
-                    parsed_args = ['%s:%s' % (k, v) for k, v in obj.items()]
+                    tmp_args = []
+                    for k, v in obj.items():
+                        arg_item = '%s:%s' % (k, v)
+                        if not re.fullmatch(r'[A-Za-z0-9_.:/@=,+-]+', arg_item):
+                            return ('', '非法的参数内容!')
+                        tmp_args.append(arg_item)
+                    parsed_args = tmp_args
             except (ValueError, TypeError):
                 pass
             if parsed_args is not None:
                 cmd.extend(parsed_args)
             else:
                 # 非 JSON 字符串(老格式或简单字符串)原样传
+                if not re.fullmatch(r'[A-Za-z0-9_.:/@=,+-]+', args):
+                    return ('', '非法的参数内容!')
                 cmd.append(args)
 
         env = os.environ.copy()
@@ -957,7 +968,7 @@ class plugin(object):
         # print(data)
         if mw.isDebugMode():
             print('run:', ' '.join(cmd))
-            print(data)
+            print('return:',data)
         # print os.path.exists(py_cmd)
         return (data[0].strip(), data[1].strip())
 
@@ -982,15 +993,16 @@ class plugin(object):
                 del sys.modules[script]
 
         cmd = "__import__('" + script + "')." + func + '(' + args + ')'
-        if mw.isDebugMode():
-            print('callback', cmd)
-
         data = None
+        
         try:
             data = eval(cmd)
         except Exception as e:
-            print(mw.getTracebackInfo())
-            return (False, mw.getTracebackInfo())        
+            data = ('', mw.getTracebackInfo())
+
+        if mw.isDebugMode():
+            print('callback:', cmd)
+            print('return:', data) 
         return (True, data)
 
 

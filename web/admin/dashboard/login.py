@@ -9,6 +9,7 @@
 # ---------------------------------------------------------------------------------
 
 import io
+import re
 import time
 import base64
 import hashlib
@@ -31,16 +32,15 @@ import thisdb
 
 from .dashboard import blueprint
 
+QUICK_LOGIN_KEY_OPTION = 'quick_login_key'
+QUICK_LOGIN_OPTION = 'quick_login'
+QUICK_LOGIN_TICKET_TTL = 60
 
 def getLoginPageUrl():
     admin_path = thisdb.getOption('admin_path')
     if admin_path:
         return '/' + admin_path
     return '/login'
-
-
-QUICK_LOGIN_KEY_OPTION = 'quick_login_key'
-QUICK_LOGIN_TICKET_TTL = 60
 
 
 def getQuickLoginKey():
@@ -59,6 +59,10 @@ def resetQuickLoginKey():
 
 
 def isQuickLoginEnabled():
+    # 快捷登录总开关, 默认关闭
+    quick_login = thisdb.getOptionByJson(QUICK_LOGIN_OPTION, default={'open': False})
+    if not (quick_login and quick_login.get('open')):
+        return False
     # 开启二次验证时不签发快捷登录票据, 避免绕过 TOTP
     two_step_verification = thisdb.getOptionByJson('two_step_verification', default={'open':False})
     return not (two_step_verification and two_step_verification.get('open'))
@@ -104,6 +108,9 @@ def quickLoginTicket():
         return mw.returnJson(False, '面板已经关闭!')
 
     if not isQuickLoginEnabled():
+        quick_login = thisdb.getOptionByJson(QUICK_LOGIN_OPTION, default={'open': False})
+        if not (quick_login and quick_login.get('open')):
+            return mw.returnJson(False, '目标面板未开启快捷登录!')
         return mw.returnJson(False, '目标面板已开启二次验证, 请手动登录!')
 
     key = request.form.get('key', '').strip()
@@ -202,7 +209,8 @@ def setErrorNum(key, empty=False, expire=3600):
     return True
 
 def login_temp_user(token):
-    if len(token) != 32:
+    token = (token or '').strip()
+    if len(token) != 32 or re.fullmatch(r'[0-9a-f]{32}', token) is None:
         return '错误的参数!'
 
     skey = mw.getClientIp() + '_temp_login'
@@ -216,16 +224,24 @@ def login_temp_user(token):
         setErrorNum(skey)
         return '验证失败!'
 
-    if stime > int(tmp_data['expire']):
+    # 一次性令牌: 已过期、已使用或状态异常的令牌一律拒绝
+    if stime > int(tmp_data['expire'] or 0):
         setErrorNum(skey)
-        return "过期"
+        return '验证失败!'
+    if int(tmp_data['state'] or 0) != 0 or int(tmp_data['login_time'] or 0) != 0:
+        setErrorNum(skey)
+        return '验证失败!'
 
     user_data = thisdb.getUserById(1)
     login_addr = mw.getClientIp() + ":" + str(request.environ.get('REMOTE_PORT'))
+
+    # 原子占用令牌: 并发或重放时只有一个请求能成功, 失败即拒绝
+    if thisdb.consumeTempLoginByToken(token, login_addr) != 1:
+        setErrorNum(skey)
+        return '验证失败!'
+
     mw.writeLog('用户临时登录', "登录成功,帐号:{1},登录IP:{2}",(user_data['name'], login_addr))
 
-    mw.M('temp_login').where('id=?',(tmp_data['id'],)).update({"login_time": stime, 'state': 1, 'login_addr': login_addr})
-    
     session.clear()  # regenerate session 防会话固定
     session['login'] = True
     session['username'] = user_data['name']
